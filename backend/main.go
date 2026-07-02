@@ -2,7 +2,10 @@ package main
 
 import (
 	"log"
+	"os"
+	"time"
 
+	"github.com/oyetanishq/nodus/backend/config"
 	"github.com/oyetanishq/nodus/backend/database"
 	"github.com/oyetanishq/nodus/backend/router"
 
@@ -19,9 +22,12 @@ func main() {
 	database.InitDB()
     database.Migrate()
 
+	// Periodically remove stale sessions so the table never grows unbounded.
+	go database.StartSessionCleanup(24*time.Hour, 1*time.Hour)
+
 	r := gin.Default()
 	r.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{"https://nodus.tanishqsingh.com", "https://nodus-puce.vercel.app"},
+		AllowOrigins:     config.AllowedOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
 		ExposeHeaders:    []string{"Content-Length"},
@@ -30,7 +36,12 @@ func main() {
 
     router.SetupHomeRoutes(r)
 
-    if err := r.Run(":3000"); err != nil {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3000"
+	}
+
+    if err := r.Run(":" + port); err != nil {
         log.Fatalf("Failed to run server: %v", err)
     }
 }

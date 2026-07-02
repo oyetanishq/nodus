@@ -1,114 +1,93 @@
-import { useEffect, useRef, useState } from "react";
-import { useParams, useSearchParams } from "react-router";
-import { iceServers } from "@/config/ice-servers";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useParams } from "react-router";
+import { useSignaling } from "@/hooks/use-signaling";
 
 import { ClipboardCopy, Loader, Mic, MicOff, Video, VideoOff } from "lucide-react";
 
-// @ts-ignore
-import Peer from "simple-peer/simplepeer.min.js";
 import { type Instance } from "simple-peer";
 import { copyToClipboard } from "@/utils/copy";
 
 export default function VideoCall() {
-    const [searchParams] = useSearchParams();
     const params = useParams<{ code: string }>();
 
+    const [stream, setStream] = useState<MediaStream | null>(null);
     const [track, setTrack] = useState<{ audio: MediaStreamTrack; video: MediaStreamTrack } | null>(null);
     const [mute, setMute] = useState(false);
     const [videoOff, setVideoOff] = useState(false);
 
-    const [connected, setConnected] = useState(false);
-    const [isInitiator] = useState(searchParams.get("initiator") === "true");
-
     const localVideoRef = useRef<HTMLVideoElement>(null);
     const remoteVideoRef = useRef<HTMLVideoElement>(null);
+    const containerRef = useRef<HTMLDivElement>(null);
 
+    // Draggable local ("your") video. Position is null until first dragged, so it
+    // stays pinned bottom-right by default.
+    const [pipPos, setPipPos] = useState<{ x: number; y: number } | null>(null);
+    const dragOffset = useRef<{ dx: number; dy: number } | null>(null);
+
+    // Acquire the local camera/mic once, and stop the tracks on unmount so the
+    // camera light does not stay on after leaving the call.
     useEffect(() => {
-        let interval: NodeJS.Timeout;
-        let localStream: MediaStream;
+        let localStream: MediaStream | null = null;
+        let cancelled = false;
 
-        const setupMedia = async () => {
+        (async () => {
             try {
-                localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-                setTrack({
-                    audio: localStream.getAudioTracks()[0],
-                    video: localStream.getVideoTracks()[0],
-                });
-
-                if (localVideoRef.current) localVideoRef.current.srcObject = localStream;
-
-                const peer = new Peer({ initiator: isInitiator, trickle: false, config: { iceServers }, stream: localStream }) as Instance;
-                (window as any).peer = peer;
-
-                if (isInitiator) {
-                    console.log("initiator");
-
-                    peer.on("signal", async (data) => {
-                        await fetch(`${import.meta.env.VITE_API_URL}/session/${params.code}`, {
-                            method: "PUT",
-                            headers: {
-                                "Content-Type": "application/json",
-                            },
-                            body: JSON.stringify({ peer1: JSON.stringify(data) }),
-                        })
-                            .then(async (response) => {
-                                return { success: response.status === 200, data: await response.json() };
-                            })
-                            .then(({ success, data }) => {
-                                if (success) {
-                                    interval = setInterval(() => {
-                                        fetch(`${import.meta.env.VITE_API_URL}/session/${params.code}`)
-                                            .then(async (response) => {
-                                                return { success: response.status === 200, data: await response.json() };
-                                            })
-                                            .then(({ success, data }) => {
-                                                if (success && data.peer2.length > 0) {
-                                                    clearInterval(interval);
-                                                    peer.signal(JSON.parse(data.peer2));
-                                                }
-                                            });
-                                    }, 2000);
-                                } else alert(data.error);
-                            });
-                    });
-                } else {
-                    console.log("receiver");
-
-                    interval = setInterval(() => {
-                        fetch(`${import.meta.env.VITE_API_URL}/session/${params.code}`)
-                            .then((res) => res.json())
-                            .then((data) => {
-                                if (data.peer1?.length > 0) {
-                                    clearInterval(interval);
-                                    peer.signal(JSON.parse(data.peer1));
-                                }
-                            });
-                    }, 2000);
-
-                    peer.on("signal", async (data) => {
-                        await fetch(`${import.meta.env.VITE_API_URL}/session/${params.code}`, {
-                            method: "PUT",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ peer2: JSON.stringify(data) }),
-                        });
-                    });
+                const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                if (cancelled) {
+                    s.getTracks().forEach((t) => t.stop());
+                    return;
                 }
-
-                peer.on("connect", () => setConnected(true));
-                peer.on("close", () => setConnected(false));
-
-                peer.on("stream", (remoteStream) => {
-                    if (remoteVideoRef.current) remoteVideoRef.current.srcObject = remoteStream;
-                });
+                localStream = s;
+                setStream(s);
+                setTrack({ audio: s.getAudioTracks()[0], video: s.getVideoTracks()[0] });
+                if (localVideoRef.current) localVideoRef.current.srcObject = s;
             } catch (error) {
                 console.error((error as Error).message);
             }
+        })();
+
+        return () => {
+            cancelled = true;
+            localStream?.getTracks().forEach((t) => t.stop());
         };
-
-        setupMedia();
-
-        return () => clearInterval(interval);
     }, []);
+
+    const onPeerCreated = useCallback((peer: Instance) => {
+        peer.on("stream", (remoteStream) => {
+            if (remoteVideoRef.current) remoteVideoRef.current.srcObject = remoteStream;
+        });
+    }, []);
+
+    const { connected, status } = useSignaling({ code: params.code!, stream, requireStream: true, onPeerCreated });
+
+    const statusText =
+        status === "connected" ? "connected" : status === "reconnecting" ? "reconnecting…" : status === "connecting" ? "connecting…" : "waiting for someone to join";
+
+    const onPipPointerDown = (e: ReactPointerEvent<HTMLVideoElement>) => {
+        const el = localVideoRef.current;
+        if (!el) return;
+        el.setPointerCapture(e.pointerId);
+        const rect = el.getBoundingClientRect();
+        dragOffset.current = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+    };
+
+    const onPipPointerMove = (e: ReactPointerEvent<HTMLVideoElement>) => {
+        if (!dragOffset.current) return;
+        const container = containerRef.current;
+        const el = localVideoRef.current;
+        if (!container || !el) return;
+
+        const c = container.getBoundingClientRect();
+        const r = el.getBoundingClientRect();
+        const x = Math.max(0, Math.min(e.clientX - c.left - dragOffset.current.dx, c.width - r.width));
+        const y = Math.max(0, Math.min(e.clientY - c.top - dragOffset.current.dy, c.height - r.height));
+        setPipPos({ x, y });
+    };
+
+    const onPipPointerUp = (e: ReactPointerEvent<HTMLVideoElement>) => {
+        dragOffset.current = null;
+        localVideoRef.current?.releasePointerCapture(e.pointerId);
+    };
 
     useEffect(() => {
         if (!track) return;
@@ -118,35 +97,67 @@ export default function VideoCall() {
     }, [mute, videoOff, track]);
 
     return (
-        <main className="flex flex-col flex-1 w-full items-center justify-start px-3 sm:px-5 md:px-8 pb-3 sm:pb-5 md:pb-8">
-            <div className="relative w-full flex-1 mb-4 px-4">
-                {/* Fullscreen remove video */}
-                <video ref={remoteVideoRef} autoPlay playsInline className="absolute inset-0 w-full h-full object-cover border rounded-md scale-x-[-1]" />
+        <main className="flex flex-col flex-1 w-full items-center justify-start px-3 sm:px-5 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-8 sm:pb-10 md:pb-12">
+            <div ref={containerRef} className="relative w-full flex-1 mb-8 sm:mb-10">
+                {/* Fullscreen remote video */}
+                <video ref={remoteVideoRef} autoPlay playsInline className="absolute inset-0 w-full h-full object-cover rounded-2xl border border-line bg-neutral-100 scale-x-[-1]" />
+
+                {/* Connection status pill */}
+                <div className="absolute top-3 left-3 z-10 flex items-center gap-2 rounded-full border border-line bg-surface/80 backdrop-blur px-3 py-1 text-xs text-muted">
+                    <span className={`size-2 rounded-full ${connected ? "bg-secondary" : "bg-amber-400 animate-pulse"}`} />
+                    <span>{statusText}</span>
+                </div>
+
                 {!connected && (
-                    <div className="flex justify-center items-center absolute inset-0 w-full h-full object-cover border border-gray-100 rounded-md shadow-2xl">
-                        <span className="text-black tracking-wide">waiting for peer</span>
-                        <Loader className="size-4 animate-spin" />
+                    <div className="absolute inset-0 flex flex-col gap-3 justify-center items-center rounded-2xl border border-line bg-neutral-50/60 backdrop-blur-[1px]">
+                        <Loader className="size-5 animate-spin text-muted" />
+                        <span className="text-sm text-muted tracking-wide">{statusText}</span>
                     </div>
                 )}
-                {/* Small local video at bottom right */}
-                <video ref={localVideoRef} autoPlay muted playsInline className="absolute bottom-4 right-4 w-1/4 aspect-video object-cover rounded-md shadow-lg scale-x-[-1]" />
+
+                {/* Small local ("your") video — draggable within the call area */}
+                <video
+                    ref={localVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    onPointerDown={onPipPointerDown}
+                    onPointerMove={onPipPointerMove}
+                    onPointerUp={onPipPointerUp}
+                    style={pipPos ? { left: pipPos.x, top: pipPos.y, right: "auto", bottom: "auto" } : undefined}
+                    className={`absolute z-20 w-1/4 aspect-video object-cover rounded-xl border border-line shadow-sm scale-x-[-1] touch-none select-none cursor-grab active:cursor-grabbing ${pipPos ? "" : "bottom-4 right-4"}`}
+                />
             </div>
 
             {/* audio and video controls */}
-            <div className="w-full flex justify-center items-center gap-4">
-                <button type="button" className="p-2 rounded-md border cursor-pointer" onClick={() => setMute((s) => !s)}>
-                    {mute ? <MicOff className="size-6" /> : <Mic className="size-6" />}
-                </button>
-                <button type="button" className="p-2 rounded-md border cursor-pointer" onClick={() => setVideoOff((s) => !s)}>
-                    {videoOff ? <VideoOff className="size-6" /> : <Video className="size-6" />}
-                </button>
-                <div
-                    onClick={() => copyToClipboard(`${window.location.href.split("?")[0]}`)}
-                    className="flex gap-2 justify-center items-center py-3 px-3 rounded-md border border-secondary bg-secondary/10 hover:bg-secondary/20 active:bg-secondary/10 duration-300 text-secondary cursor-pointer"
+            <div className="flex justify-center items-center gap-2 rounded-full border border-line bg-surface px-2 py-2 shadow-sm">
+                <button
+                    type="button"
+                    onClick={() => setMute((s) => !s)}
+                    className={`flex items-center justify-center size-10 rounded-full transition cursor-pointer ${mute ? "bg-neutral-100 text-ink" : "text-muted hover:bg-neutral-100"}`}
+                    aria-label={mute ? "Unmute" : "Mute"}
                 >
-                    <span className="text-xs">CODE: {params.code?.toUpperCase()}</span>
+                    {mute ? <MicOff className="size-5" /> : <Mic className="size-5" />}
+                </button>
+                <button
+                    type="button"
+                    onClick={() => setVideoOff((s) => !s)}
+                    className={`flex items-center justify-center size-10 rounded-full transition cursor-pointer ${videoOff ? "bg-neutral-100 text-ink" : "text-muted hover:bg-neutral-100"}`}
+                    aria-label={videoOff ? "Turn camera on" : "Turn camera off"}
+                >
+                    {videoOff ? <VideoOff className="size-5" /> : <Video className="size-5" />}
+                </button>
+
+                <span className="mx-1 h-6 w-px bg-line" />
+
+                <button
+                    type="button"
+                    onClick={() => copyToClipboard(`${window.location.href.split("?")[0]}`)}
+                    className="flex gap-2 justify-center items-center h-10 pl-3 pr-4 rounded-full text-muted hover:text-secondary hover:bg-neutral-100 transition cursor-pointer"
+                >
                     <ClipboardCopy className="size-4" />
-                </div>
+                    <span className="text-sm">Copy link</span>
+                </button>
             </div>
         </main>
     );

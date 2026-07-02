@@ -1,15 +1,26 @@
 @import "tailwindcss";
 
 :root {
+    /* green kept only as a small accent */
     --color-primary: #7ed957;
     --color-secondary: #00bf63;
-    --color-background: #fdfff6;
+
+    /* neutral, light surface scale */
+    --color-background: #fbfbfa;
+    --color-surface: #ffffff;
+    --color-ink: #18181b;
+    --color-muted: #71717a;
+    --color-line: #e4e4e7;
 }
 
 @theme {
     --color-primary: var(--color-primary);
     --color-secondary: var(--color-secondary);
     --color-background: var(--color-background);
+    --color-surface: var(--color-surface);
+    --color-ink: var(--color-ink);
+    --color-muted: var(--color-muted);
+    --color-line: var(--color-line);
 }
 
 html,
@@ -17,8 +28,13 @@ body {
     margin: 0;
     padding: 0;
 
-    letter-spacing: -0.025em;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--color-ink);
     background-color: var(--color-background);
+
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
 }
 
 #root {
